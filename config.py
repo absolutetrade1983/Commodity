@@ -28,5 +28,5 @@ NVIDIA_API_KEY = get_secret("NVIDIA_API_KEY")
 # Current NVIDIA NIM model
 NVIDIA_MODEL = get_secret(
     "NVIDIA_MODEL",
-    "deepseek-ai/deepseek-v4-flash"
+    "nvidia/nemotron-3.5-super-vl-120b-a12b"
 )
