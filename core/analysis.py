@@ -191,3 +191,92 @@ def build_five_indicator_consensus(snapshot, price_action, oi_state, option_summ
 
     return {"votes": votes, "buy_count": buy_count, "sell_count": sell_count,
             "final_signal": final, "agreement": 5 if final in ("BUY", "SELL") else max(buy_count, sell_count)}
+
+
+def build_orderflow_proxy(df, bins=24, value_area_pct=0.70):
+    """
+    OHLCV-based order-flow proxy. True bid/ask delta requires trade/footprint data.
+    Signed volume is estimated from candle direction; it is not exchange aggressor data.
+    """
+    if df is None or len(df) < 2:
+        raise ValueError("At least two candles are required for order-flow analysis.")
+    work = df.copy()
+    for col in ("open", "high", "low", "close", "volume"):
+        if col not in work.columns:
+            raise ValueError(f"Missing required column: {col}")
+        work[col] = pd.to_numeric(work[col], errors="coerce")
+    work = work.dropna(subset=["open", "high", "low", "close", "volume"])
+    work = work[work["volume"] >= 0]
+    if work.empty:
+        raise ValueError("No valid OHLCV candles for order-flow analysis.")
+
+    # Candle-direction signed volume is only a proxy for buyer/seller pressure.
+    signed = work["volume"].where(work["close"] > work["open"], 0.0)
+    signed = signed - work["volume"].where(work["close"] < work["open"], 0.0)
+    total_volume = float(work["volume"].sum())
+    delta = float(signed.sum())
+    buy_proxy = float(work.loc[work["close"] > work["open"], "volume"].sum())
+    sell_proxy = float(work.loc[work["close"] < work["open"], "volume"].sum())
+    neutral_proxy = max(total_volume - buy_proxy - sell_proxy, 0.0)
+    denom = buy_proxy + sell_proxy
+    buy_pct = 50.0 if denom <= 0 else buy_proxy / denom * 100.0
+    sell_pct = 50.0 if denom <= 0 else sell_proxy / denom * 100.0
+    if buy_pct >= 55:
+        pressure = "BUYERS STRONGER"
+    elif sell_pct >= 55:
+        pressure = "SELLERS STRONGER"
+    else:
+        pressure = "BALANCED"
+
+    # Approximate volume profile using typical price per candle, binned by price.
+    typical = (work["high"] + work["low"] + work["close"]) / 3.0
+    pmin, pmax = float(typical.min()), float(typical.max())
+    if pmax <= pmin:
+        profile = pd.DataFrame({"price": [pmin], "volume": [total_volume]})
+    else:
+        edges = pd.Series(pd.cut(typical, bins=max(6, int(bins)), include_lowest=True))
+        grouped = work.assign(_bin=edges, _vol=work["volume"]).groupby("_bin", observed=False)["_vol"].sum()
+        profile = pd.DataFrame({"volume": grouped.values})
+        profile["price"] = [float((b.left + b.right) / 2) for b in grouped.index]
+        profile = profile.sort_values("price").reset_index(drop=True)
+    if profile.empty or float(profile["volume"].sum()) <= 0:
+        poc = float(work["close"].iloc[-1])
+        vah = val = poc
+    else:
+        poc_idx = int(profile["volume"].idxmax())
+        poc = float(profile.loc[poc_idx, "price"])
+        target = float(profile["volume"].sum()) * float(value_area_pct)
+        chosen = {poc_idx}
+        accumulated = float(profile.loc[poc_idx, "volume"])
+        lo = hi = poc_idx
+        while accumulated < target and (lo > 0 or hi < len(profile)-1):
+            lower_vol = float(profile.loc[lo-1, "volume"]) if lo > 0 else -1
+            upper_vol = float(profile.loc[hi+1, "volume"]) if hi < len(profile)-1 else -1
+            if upper_vol >= lower_vol and hi < len(profile)-1:
+                hi += 1
+                chosen.add(hi)
+                accumulated += float(profile.loc[hi, "volume"])
+            elif lo > 0:
+                lo -= 1
+                chosen.add(lo)
+                accumulated += float(profile.loc[lo, "volume"])
+            else:
+                break
+        val = float(profile.loc[min(chosen), "price"])
+        vah = float(profile.loc[max(chosen), "price"])
+
+    return {
+        "delta_proxy": delta,
+        "buy_volume_proxy": buy_proxy,
+        "sell_volume_proxy": sell_proxy,
+        "neutral_volume_proxy": neutral_proxy,
+        "buy_pct": buy_pct,
+        "sell_pct": sell_pct,
+        "pressure": pressure,
+        "profile": profile,
+        "poc": poc,
+        "vah": vah,
+        "val": val,
+        "total_volume": total_volume,
+        "method": "OHLCV candle-direction estimate; not true bid/ask delta",
+    }
