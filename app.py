@@ -3,10 +3,11 @@ import pandas as pd
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from config import get_secret, NVIDIA_MODEL
+from config import get_secret
 from core.fyers_client import FyersClient
-from core.analysis import build_technical_snapshot, calculate_levels
+from core.analysis import build_technical_snapshot, calculate_levels, build_price_action, interpret_oi, build_five_indicator_consensus
 from core.llm_client import explain_market
+from core.news import fetch_crude_news
 
 st.set_page_config(page_title="COMMODEX", page_icon="⬡", layout="wide")
 st.title("⬡ COMMODEX")
@@ -33,8 +34,7 @@ with c1:
     instrument = st.selectbox("Commodity", ["CRUDEOIL", "CRUDEOILM"],
                               format_func=lambda x: "Crude Oil" if x == "CRUDEOIL" else "Crude Oil Mini")
 with c2:
-    timeframe = st.selectbox("Timeframe", ["5", "15"],
-                             format_func=lambda x: x + " minutes")
+    timeframe = st.selectbox("Timeframe", ["5", "15"], format_func=lambda x: x + " minutes")
 
 auto = st.checkbox("Auto refresh every 60 seconds", value=False)
 if auto:
@@ -49,8 +49,6 @@ if st.button("Refresh data", use_container_width=True):
 
 @st.cache_resource(show_spinner=False)
 def get_fyers_client():
-    # Keep the generated FYERS session token in the running Streamlit process.
-    # A fresh auth code may be needed after the app process restarts.
     return FyersClient()
 
 @st.cache_data(ttl=45, show_spinner=False)
@@ -65,6 +63,52 @@ def load_market(symbol, tf):
     frame = frame.set_index("time").sort_index()
     return fyers_symbol, client.get_ltp(fyers_symbol), frame
 
+@st.cache_data(ttl=60, show_spinner=False)
+def load_options(symbol, futures_symbol):
+    return get_fyers_client().get_commodity_option_chain(symbol, futures_symbol, strikecount=10)
+
+@st.cache_data(ttl=300, show_spinner=False)
+def load_news():
+    return fetch_crude_news()
+
+def unpack_option_analysis(payload):
+    chain = payload.get("optionsChain", []) or []
+    legs = [x for x in chain if float(x.get("strike_price", -1) or -1) > 0]
+    calls = [x for x in legs if str(x.get("option_type", "")).upper() in ("CE", "CALL")]
+    puts = [x for x in legs if str(x.get("option_type", "")).upper() in ("PE", "PUT")]
+    call_oi = float(payload.get("callOi", sum(float(x.get("oi", 0) or 0) for x in calls)) or 0)
+    put_oi = float(payload.get("putOi", sum(float(x.get("oi", 0) or 0) for x in puts)) or 0)
+    pcr = put_oi / call_oi if call_oi > 0 else None
+    iv_values = []
+    for leg in legs:
+        greeks = leg.get("greeks") or {}
+        iv = greeks.get("iv", greeks.get("implied_volatility"))
+        try:
+            if iv is not None and float(iv) > 0:
+                iv_values.append(float(iv))
+        except (TypeError, ValueError):
+            pass
+    atm = min(legs, key=lambda x: abs(float(x.get("strike_price", 0) or 0) - float((chain[0] or {}).get("fp", 0) or 0))) if legs and chain else None
+    atm_iv = None
+    if atm:
+        g = atm.get("greeks") or {}
+        vals = [g.get("iv"), g.get("implied_volatility")]
+        for v in vals:
+            try:
+                if v is not None and float(v) > 0:
+                    atm_iv = float(v); break
+            except (TypeError, ValueError):
+                pass
+    summary = {
+        "underlying": payload.get("_requested_underlying", "FYERS option-chain underlying"),
+        "expiry": payload.get("expiryData", [{}])[0].get("date") if payload.get("expiryData") else payload.get("date"),
+        "call_oi": call_oi, "put_oi": put_oi, "pcr": pcr,
+        "atm_iv": atm_iv, "mean_iv": sum(iv_values)/len(iv_values) if iv_values else None,
+        "iv_min": min(iv_values) if iv_values else None, "iv_max": max(iv_values) if iv_values else None,
+        "legs": legs
+    }
+    return summary
+
 try:
     with st.spinner("Fetching MCX market data from FYERS..."):
         fyers_symbol, ltp, df = load_market(instrument, timeframe)
@@ -77,29 +121,130 @@ try:
 
     snapshot = build_technical_snapshot(df)
     levels = calculate_levels(df, ltp)
+    pa = build_price_action(df)
     st.subheader("Technical snapshot")
     a, b, c, d = st.columns(4)
     a.metric("Trend", snapshot["trend"])
     b.metric("RSI (14)", f'{snapshot["rsi"]:.1f}')
     c.metric("EMA 20", f'₹{snapshot["ema20"]:,.2f}')
     d.metric("ATR (14)", f'₹{snapshot["atr"]:,.2f}')
+    ad1, ad2, ad3 = st.columns(3)
+    ad1.metric("ADX (14)", f'{snapshot["adx14"]:.1f}')
+    ad2.metric("+DI / -DI", f'{snapshot["plus_di14"]:.1f} / {snapshot["minus_di14"]:.1f}')
+    ad3.metric("ADX strength", snapshot["adx_strength"])
+    st.caption(f'Directional movement: {snapshot["adx_direction"]}. ADX measures trend strength, not direction; +DI/-DI provide directional context.')
+
+    st.subheader("Price action")
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Market structure", pa["structure"])
+    p2.metric("Break of structure", pa["bos"])
+    p3.metric("CHoCH", pa["choch"])
+    p4, p5, p6 = st.columns(3)
+    p4.metric("Candle read", pa["candle"])
+    p5.metric("Liquidity read", pa["liquidity"])
+    p6.metric("Support / Resistance", "—" if pa["support"] is None else f'{pa["support"]:,.2f} / {pa["resistance"]:,.2f}')
+    st.caption("Swing structure uses confirmed local highs/lows; BOS, CHoCH and liquidity sweep are rule-based heuristics, not institutional order-flow detection.")
+
+    st.subheader("Open Interest")
+    oi_change = snapshot.get("oi_change")
+    oi_state = interpret_oi(float(df["close"].iloc[-1]-df["close"].iloc[-2]), oi_change) if oi_change is not None else "OI unavailable from FYERS candles"
+    o1, o2, o3 = st.columns(3)
+    o1.metric("Latest futures OI", "Unavailable" if snapshot.get("oi") is None else f'{snapshot["oi"]:,.0f}')
+    o2.metric("OI change vs previous candle", "Unavailable" if oi_change is None else f'{oi_change:+,.0f}')
+    o3.metric("Futures positioning read", oi_state)
+    st.caption("Buildup labels compare price change and OI change between the latest two candles; they are positioning heuristics.")
+
+    st.subheader("Options OI & IV")
+    option_summary = None
+    try:
+        with st.spinner("Fetching MCX option chain and Greeks from FYERS..."):
+            option_payload = load_options(instrument, fyers_symbol)
+            option_summary = unpack_option_analysis(option_payload)
+        v1, v2, v3, v4 = st.columns(4)
+        v1.metric("Call OI", f'{option_summary["call_oi"]:,.0f}')
+        v2.metric("Put OI", f'{option_summary["put_oi"]:,.0f}')
+        v3.metric("PCR (Put OI / Call OI)", "Unavailable" if option_summary["pcr"] is None else f'{option_summary["pcr"]:.2f}')
+        v4.metric("ATM IV", "Unavailable" if option_summary["atm_iv"] is None else f'{option_summary["atm_iv"]:.2f}%')
+        if option_summary["mean_iv"] is not None:
+            st.caption(f'Nearby-strike IV range: {option_summary["iv_min"]:.2f}%–{option_summary["iv_max"]:.2f}% • Average: {option_summary["mean_iv"]:.2f}% • Expiry: {option_summary["expiry"] or "not returned"}')
+        else:
+            st.warning("Option chain returned but per-strike IV was not present. Check FYERS API permissions/response.")
+        if option_summary["legs"]:
+            table = []
+            for leg in option_summary["legs"]:
+                g = leg.get("greeks") or {}
+                table.append({
+                    "Strike": leg.get("strike_price"), "Type": leg.get("option_type"),
+                    "LTP": leg.get("ltp", leg.get("last_price")),
+                    "OI": leg.get("oi"), "OI change": leg.get("oich"),
+                    "IV %": g.get("iv", g.get("implied_volatility")),
+                    "Delta": g.get("delta"), "Theta": g.get("theta")
+                })
+            st.dataframe(pd.DataFrame(table), use_container_width=True, hide_index=True)
+        st.caption(f'Option-chain source: {option_summary["underlying"]}. IV is FYERS-provided option Greek data, not inferred from futures.')
+    except Exception as option_error:
+        st.warning(f"MCX option-chain / IV data unavailable: {option_error}")
+        st.caption("The dashboard will not fabricate IV. Verify that FYERS exposes the selected MCX underlying and option contracts for your API account.")
+
+    consensus = build_five_indicator_consensus(snapshot, pa, oi_state, option_summary)
+    st.subheader("5-indicator trade confirmation")
+    st.caption("A trade is generated only when all five votes agree in the same direction. Missing or neutral data counts as WAIT.")
+    vote_cols = st.columns(5)
+    for col, (vote_name, vote) in zip(vote_cols, consensus["votes"].items()):
+        col.metric(vote_name, vote)
+    if consensus["final_signal"] == "BUY":
+        st.success("CONFIRMED BUY — all 5 indicators agree.")
+    elif consensus["final_signal"] == "SELL":
+        st.error("CONFIRMED SELL — all 5 indicators agree.")
+    else:
+        st.warning(f"NO TRADE / WAIT — BUY votes: {consensus['buy_count']}/5, SELL votes: {consensus['sell_count']}/5. All five must agree.")
+
+    if consensus["final_signal"] == "WAIT":
+        levels = {"entry": float(ltp), "stop": float(ltp), "target1": float(ltp),
+                  "target2": float(ltp), "target3": float(ltp)}
+    else:
+        # Recalculate reference levels in the confirmed consensus direction.
+        atr_value = max(float(snapshot["atr"]), 0.01)
+        direction = 1 if consensus["final_signal"] == "BUY" else -1
+        risk_value = 1.2 * atr_value
+        entry_value = float(ltp)
+        stop_value = entry_value - direction * risk_value
+        levels = {"entry": entry_value, "stop": stop_value,
+                  "target1": entry_value + direction * risk_value,
+                  "target2": entry_value + direction * risk_value * 1.5,
+                  "target3": entry_value + direction * risk_value * 2.0}
 
     st.subheader("Trade levels (reference only)")
     x, y, z, w = st.columns(4)
-    x.metric("Bias", snapshot["bias"])
+    x.metric("Confirmed signal", consensus["final_signal"])
     y.metric("Reference entry", f'₹{levels["entry"]:,.2f}')
     z.metric("Stop loss", f'₹{levels["stop"]:,.2f}')
     w.metric("Target 1", f'₹{levels["target1"]:,.2f}')
     q1, q2 = st.columns(2)
     q1.metric("Target 2", f'₹{levels["target2"]:,.2f}')
     q2.metric("Target 3", f'₹{levels["target3"]:,.2f}')
-    st.caption("Levels are calculated from FYERS MCX futures candles, not a physical spot quote. Confirm contract, liquidity, tick size and risk before any trade.")
+    st.caption("Levels are calculated from FYERS MCX futures candles, not a physical spot quote. These are reference levels, not guaranteed trade calls.")
+
+    st.subheader("Crude Oil news analysis")
+    news_items = load_news()
+    if news_items:
+        for item in news_items:
+            title = item["title"]
+            if item["link"]:
+                st.markdown(f'- [{title}]({item["link"]})')
+            else:
+                st.write("- " + title)
+            st.caption(" • ".join(x for x in [item["source"], item["published"]] if x))
+    else:
+        st.warning("News feed unavailable. No headlines will be invented.")
+    st.caption("News is sourced from Google News RSS search results for the last 7 days. Verify important events against primary sources before acting.")
 
     if st.button("Run NVIDIA AI analysis", type="primary", use_container_width=True):
-        with st.spinner("NVIDIA is reviewing the latest candle data..."):
+        with st.spinner("NVIDIA is reviewing technicals, price action, OI, IV and news..."):
             try:
-                answer = explain_market(snapshot, levels, instrument, timeframe)
-                st.session_state["ai_answer"] = answer
+                oi_payload = {"futures_oi_state": oi_state, "futures_oi": snapshot.get("oi"), "futures_oi_change": oi_change}
+                iv_payload = {k: option_summary.get(k) for k in ("expiry", "call_oi", "put_oi", "pcr", "atm_iv", "mean_iv", "iv_min", "iv_max")} if option_summary else "Unavailable"
+                st.session_state["ai_answer"] = explain_market(snapshot, levels, instrument, timeframe, {**pa, "five_indicator_consensus": consensus}, oi_payload, iv_payload, news_items)
             except Exception as e:
                 st.error(f"NVIDIA analysis failed: {e}")
     if st.session_state.get("ai_answer"):
