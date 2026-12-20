@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 
 from config import get_secret
 from core.fyers_client import FyersClient
-from core.analysis import build_technical_snapshot, calculate_levels, build_price_action, interpret_oi, build_five_indicator_consensus
+from core.analysis import build_technical_snapshot, calculate_levels, build_price_action, interpret_oi, build_five_indicator_consensus, build_orderflow_proxy
 from core.llm_client import explain_market
 from core.news import fetch_crude_news
 
@@ -133,6 +133,27 @@ try:
     ad2.metric("+DI / -DI", f'{snapshot["plus_di14"]:.1f} / {snapshot["minus_di14"]:.1f}')
     ad3.metric("ADX strength", snapshot["adx_strength"])
     st.caption(f'Directional movement: {snapshot["adx_direction"]}. ADX measures trend strength, not direction; +DI/-DI provide directional context.')
+
+    st.subheader("Buyer vs Seller Pressure")
+    orderflow = build_orderflow_proxy(df)
+    bp1, bp2, bp3, bp4 = st.columns(4)
+    bp1.metric("Pressure", orderflow["pressure"])
+    bp2.metric("Buy volume (proxy)", f'{orderflow["buy_volume_proxy"]:,.0f}')
+    bp3.metric("Sell volume (proxy)", f'{orderflow["sell_volume_proxy"]:,.0f}')
+    bp4.metric("Delta (proxy)", f'{orderflow["delta_proxy"]:+,.0f}')
+    st.progress(min(max(orderflow["buy_pct"] / 100.0, 0.0), 1.0),
+                text=f'Buy-side candle volume {orderflow["buy_pct"]:.1f}% • Sell-side {orderflow["sell_pct"]:.1f}%')
+    st.caption("Important: FYERS OHLCV candles do not identify actual aggressive buyer/seller trades. This is a candle-direction volume estimate, not true bid/ask order-flow delta.")
+
+    st.subheader("Volume Profile")
+    vp1, vp2, vp3 = st.columns(3)
+    vp1.metric("POC", f'₹{orderflow["poc"]:,.2f}')
+    vp2.metric("Value Area High", f'₹{orderflow["vah"]:,.2f}')
+    vp3.metric("Value Area Low", f'₹{orderflow["val"]:,.2f}')
+    profile_view = orderflow["profile"].copy()
+    profile_view["Price level"] = profile_view["price"].map(lambda x: f"₹{x:,.2f}")
+    st.bar_chart(profile_view.set_index("Price level")[["volume"]], horizontal=True, use_container_width=True)
+    st.caption("Volume profile is an approximation: each candle's volume is assigned to its typical price (H+L+C)/3. POC/VAH/VAL are estimates, not tick-level traded-at-price data.")
 
     st.subheader("Price action")
     p1, p2, p3 = st.columns(3)
