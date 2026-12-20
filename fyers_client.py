@@ -91,10 +91,33 @@ class FyersClient:
         payload = self._get("history", {
             "symbol": symbol, "resolution": str(interval), "date_format": "0",
             "range_from": str(int(start.timestamp())), "range_to": str(int(end.timestamp())),
-            "cont_flag": "1",
+            "cont_flag": "1", "oi_flag": "1",
         })
         return [
             {"timestamp": c[0], "open": c[1], "high": c[2], "low": c[3],
-             "close": c[4], "volume": c[5] if len(c) > 5 else 0}
+             "close": c[4], "volume": c[5] if len(c) > 5 else 0,
+             "oi": c[6] if len(c) > 6 else None}
             for c in payload.get("candles", [])
         ]
+
+    def get_option_chain(self, symbol, strikecount=10):
+        """Fetch live MCX option-chain OI and per-strike IV/Greeks."""
+        return self._get("options-chain-v3", {
+            "symbol": symbol, "strikecount": str(strikecount), "greeks": "1"
+        })
+
+    def get_commodity_option_chain(self, instrument, futures_symbol, strikecount=10):
+        # FYERS option-chain endpoint accepts an underlying symbol. Try the root
+        # commodity symbol first, then the active futures symbol for compatibility.
+        candidates = [f"MCX:{instrument}", futures_symbol]
+        errors = []
+        for underlying in dict.fromkeys(candidates):
+            try:
+                payload = self.get_option_chain(underlying, strikecount)
+                if payload.get("optionsChain"):
+                    payload["_requested_underlying"] = underlying
+                    return payload
+            except Exception as exc:
+                errors.append(f"{underlying}: {exc}")
+        raise RuntimeError("FYERS option chain unavailable. " + " | ".join(errors))
+
