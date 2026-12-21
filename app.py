@@ -236,29 +236,55 @@ try:
                   "target3": entry_value + direction * risk_value * 2.0}
 
     st.subheader("Trade levels (reference only)")
-    x, y, z, w = st.columns(4)
-    x.metric("Confirmed signal", consensus["final_signal"])
-    y.metric("Reference entry", f'₹{levels["entry"]:,.2f}')
-    z.metric("Stop loss", f'₹{levels["stop"]:,.2f}')
-    w.metric("Target 1", f'₹{levels["target1"]:,.2f}')
-    q1, q2 = st.columns(2)
-    q1.metric("Target 2", f'₹{levels["target2"]:,.2f}')
-    q2.metric("Target 3", f'₹{levels["target3"]:,.2f}')
-    st.caption("Levels are calculated from FYERS MCX futures candles, not a physical spot quote. These are reference levels, not guaranteed trade calls.")
+    # Do not display the live market price as an entry when the system has no confirmed trade.
+    if consensus["final_signal"] == "WAIT":
+        x, y, z, w = st.columns(4)
+        x.metric("Confirmed signal", "WAIT")
+        y.metric("Entry", "—")
+        z.metric("Stop loss", "—")
+        w.metric("Target 1", "—")
+        q1, q2 = st.columns(2)
+        q1.metric("Target 2", "—")
+        q2.metric("Target 3", "—")
+        st.caption("No confirmed setup. Entry, stop loss and targets will appear only after all five indicators agree.")
+    else:
+        x, y, z, w = st.columns(4)
+        x.metric("Confirmed signal", consensus["final_signal"])
+        y.metric("Reference entry", f'₹{levels["entry"]:,.2f}')
+        z.metric("Stop loss", f'₹{levels["stop"]:,.2f}')
+        w.metric("Target 1", f'₹{levels["target1"]:,.2f}')
+        q1, q2 = st.columns(2)
+        q1.metric("Target 2", f'₹{levels["target2"]:,.2f}')
+        q2.metric("Target 3", f'₹{levels["target3"]:,.2f}')
+        st.caption("Levels are calculated from FYERS MCX futures candles, not a physical spot quote. These are reference levels, not guaranteed trade calls.")
 
-    st.subheader("Crude Oil news analysis")
+    st.subheader("Crude Oil live news & sentiment")
     news_items = load_news()
     if news_items:
+        bullish_count = sum(1 for item in news_items if item.get("impact") == "Bullish")
+        bearish_count = sum(1 for item in news_items if item.get("impact") == "Bearish")
+        mixed_count = len(news_items) - bullish_count - bearish_count
+        n1, n2, n3 = st.columns(3)
+        n1.metric("Bullish for crude", bullish_count)
+        n2.metric("Bearish for crude", bearish_count)
+        n3.metric("Neutral / mixed", mixed_count)
+        st.caption("Green = upward pressure on crude prices • Red = downward pressure • Yellow = mixed/unclear. This is headline-based classification, not a guaranteed price forecast.")
+
         for item in news_items:
-            title = item["title"]
-            if item["link"]:
-                st.markdown(f'- [{title}]({item["link"]})')
-            else:
-                st.write("- " + title)
-            st.caption(" • ".join(x for x in [item["source"], item["published"]] if x))
+            with st.container(border=True):
+                impact = item.get("impact", "Neutral / Mixed")
+                if impact == "Bullish":
+                    st.success("BULLISH FOR CRUDE OIL")
+                elif impact == "Bearish":
+                    st.error("BEARISH FOR CRUDE OIL")
+                else:
+                    st.warning("NEUTRAL / MIXED")
+                st.markdown(f'**[{item["title"]}]({item["link"]})**')
+                st.caption(" • ".join(x for x in [item.get("source"), item.get("published")] if x))
+                st.write(item.get("reason", "Impact not established from headline."))
     else:
-        st.warning("News feed unavailable. No headlines will be invented.")
-    st.caption("News is sourced from Google News RSS search results for the last 7 days. Verify important events against primary sources before acting.")
+        st.warning("Latest crude-oil news feed unavailable. No headlines or sentiment will be invented.")
+    st.caption("Source: Google News RSS search, filtered to the latest 72 hours and deduplicated. Sentiment is a rule-based headline estimate; verify major events against primary sources such as EIA and OPEC.")
 
     if st.button("Run NVIDIA AI analysis", type="primary", use_container_width=True):
         with st.spinner("NVIDIA is reviewing technicals, price action, OI, IV and news..."):
