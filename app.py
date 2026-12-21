@@ -207,18 +207,18 @@ try:
         st.warning(f"MCX option-chain / IV data unavailable: {option_error}")
         st.caption("The dashboard will not fabricate IV. Verify that FYERS exposes the selected MCX underlying and option contracts for your API account.")
 
-    consensus = build_five_indicator_consensus(snapshot, pa, oi_state, option_summary)
+    consensus = build_five_indicator_consensus(snapshot, pa, oi_state, option_summary, orderflow)
     st.subheader("5-indicator trade confirmation")
-    st.caption("A trade is generated only when all five votes agree in the same direction. Missing or neutral data counts as WAIT.")
+    st.caption("A trade is generated only when all five core confirmations agree. OI and PCR are supplementary; missing data does not block the signal.")
     vote_cols = st.columns(5)
     for col, (vote_name, vote) in zip(vote_cols, consensus["votes"].items()):
         col.metric(vote_name, vote)
     if consensus["final_signal"] == "BUY":
-        st.success("CONFIRMED BUY — all 5 indicators agree.")
+        st.success("CONFIRMED BUY — all 5 core confirmations agree.")
     elif consensus["final_signal"] == "SELL":
-        st.error("CONFIRMED SELL — all 5 indicators agree.")
+        st.error("CONFIRMED SELL — all 5 core confirmations agree.")
     else:
-        st.warning(f"NO TRADE / WAIT — BUY votes: {consensus['buy_count']}/5, SELL votes: {consensus['sell_count']}/5. All five must agree.")
+        st.warning(f"NO TRADE / WAIT — BUY votes: {consensus['buy_count']}/5, SELL votes: {consensus['sell_count']}/5. All five core confirmations must agree.")
 
     if consensus["final_signal"] == "WAIT":
         levels = {"entry": float(ltp), "stop": float(ltp), "target1": float(ltp),
@@ -260,31 +260,13 @@ try:
 
     st.subheader("Crude Oil live news & sentiment")
     news_items = load_news()
-    if news_items:
-        bullish_count = sum(1 for item in news_items if item.get("impact") == "Bullish")
-        bearish_count = sum(1 for item in news_items if item.get("impact") == "Bearish")
-        mixed_count = len(news_items) - bullish_count - bearish_count
-        n1, n2, n3 = st.columns(3)
-        n1.metric("Bullish for crude", bullish_count)
-        n2.metric("Bearish for crude", bearish_count)
-        n3.metric("Neutral / mixed", mixed_count)
-        st.caption("Green = upward pressure on crude prices • Red = downward pressure • Yellow = mixed/unclear. This is headline-based classification, not a guaranteed price forecast.")
-
-        for item in news_items:
-            with st.container(border=True):
-                impact = item.get("impact", "Neutral / Mixed")
-                if impact == "Bullish":
-                    st.success("BULLISH FOR CRUDE OIL")
-                elif impact == "Bearish":
-                    st.error("BEARISH FOR CRUDE OIL")
-                else:
-                    st.warning("NEUTRAL / MIXED")
-                st.markdown(f'**[{item["title"]}]({item["link"]})**')
-                st.caption(" • ".join(x for x in [item.get("source"), item.get("published")] if x))
-                st.write(item.get("reason", "Impact not established from headline."))
-    else:
-        st.warning("Latest crude-oil news feed unavailable. No headlines or sentiment will be invented.")
-    st.caption("Source: Google News RSS search, filtered to the latest 72 hours and deduplicated. Sentiment is a rule-based headline estimate; verify major events against primary sources such as EIA and OPEC.")
+    bullish_count = sum(1 for item in news_items if item.get("impact") == "Bullish")
+    bearish_count = sum(1 for item in news_items if item.get("impact") == "Bearish")
+    mixed_count = sum(1 for item in news_items if item.get("impact") not in ("Bullish", "Bearish"))
+    n1, n2, n3 = st.columns(3)
+    n1.metric("Bullish for crude", bullish_count)
+    n2.metric("Bearish for crude", bearish_count)
+    n3.metric("Neutral / mixed", mixed_count)
 
     if st.button("Run NVIDIA AI analysis", type="primary", use_container_width=True):
         with st.spinner("NVIDIA is reviewing technicals, price action, OI, IV and news..."):
