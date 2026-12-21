@@ -126,18 +126,11 @@ def interpret_oi(price_change, oi_change):
     return "Mixed / unchanged"
 
 
-def build_five_indicator_consensus(snapshot, price_action, oi_state, option_summary):
+def build_five_indicator_consensus(snapshot, price_action, oi_state, option_summary, orderflow=None):
+    """Five core votes: technical, price action, ADX/DI, delta pressure, volume profile.
+    Futures OI and Options PCR are supplementary context and never block a signal.
     """
-    Five independent directional votes:
-    1) EMA/trend + RSI technical bias
-    2) Price-action structure / BOS
-    3) ADX direction via +DI/-DI (ADX confirms strength only)
-    4) Futures OI positioning
-    5) Options OI/PCR positioning
-
-    IV is treated as a risk/volatility filter, not a directional vote.
-    Missing/neutral/conflicting inputs do not count as agreement.
-    """
+    orderflow = orderflow or {}
     votes = {}
 
     tech = snapshot.get("bias", "WAIT")
@@ -162,35 +155,43 @@ def build_five_indicator_consensus(snapshot, price_action, oi_state, option_summ
     else:
         votes["ADX / DI"] = "WAIT"
 
-    oi_text = str(oi_state).lower()
-    if "long buildup" in oi_text:
-        votes["Futures OI"] = "BUY"
-    elif "short buildup" in oi_text:
-        votes["Futures OI"] = "SELL"
+    delta = float(orderflow.get("delta_proxy", 0) or 0)
+    buy_pct = float(orderflow.get("buy_pct", 50) or 50)
+    sell_pct = float(orderflow.get("sell_pct", 50) or 50)
+    if delta > 0 and buy_pct >= 52:
+        votes["Delta / Pressure"] = "BUY"
+    elif delta < 0 and sell_pct >= 52:
+        votes["Delta / Pressure"] = "SELL"
     else:
-        votes["Futures OI"] = "WAIT"
+        votes["Delta / Pressure"] = "WAIT"
 
-    pcr = option_summary.get("pcr") if option_summary else None
-    if pcr is None:
-        votes["Options OI / PCR"] = "WAIT"
-    elif pcr >= 1.15:
-        votes["Options OI / PCR"] = "BUY"
-    elif pcr <= 0.85:
-        votes["Options OI / PCR"] = "SELL"
+    last_price = float(snapshot.get("last", 0) or 0)
+    vah, val = orderflow.get("vah"), orderflow.get("val")
+    if vah is not None and val is not None and last_price > float(vah):
+        votes["Volume Profile"] = "BUY"
+    elif vah is not None and val is not None and last_price < float(val):
+        votes["Volume Profile"] = "SELL"
     else:
-        votes["Options OI / PCR"] = "WAIT"
+        votes["Volume Profile"] = "WAIT"
 
     buy_count = sum(v == "BUY" for v in votes.values())
     sell_count = sum(v == "SELL" for v in votes.values())
-    if buy_count == 5:
-        final = "BUY"
-    elif sell_count == 5:
-        final = "SELL"
-    else:
-        final = "WAIT"
+    final = "BUY" if buy_count == 5 else "SELL" if sell_count == 5 else "WAIT"
 
-    return {"votes": votes, "buy_count": buy_count, "sell_count": sell_count,
-            "final_signal": final, "agreement": 5 if final in ("BUY", "SELL") else max(buy_count, sell_count)}
+    oi_text = str(oi_state).lower()
+    oi_context = ("BUY" if "long buildup" in oi_text else
+                  "SELL" if "short buildup" in oi_text else "Unavailable / neutral")
+    pcr = option_summary.get("pcr") if option_summary else None
+    pcr_context = ("Unavailable" if pcr is None else
+                   "BUY bias" if pcr >= 1.15 else
+                   "SELL bias" if pcr <= 0.85 else "Neutral")
+
+    return {
+        "votes": votes, "buy_count": buy_count, "sell_count": sell_count,
+        "final_signal": final,
+        "agreement": 5 if final in ("BUY", "SELL") else max(buy_count, sell_count),
+        "oi_context": oi_context, "pcr_context": pcr_context,
+    }
 
 
 def build_orderflow_proxy(df, bins=24, value_area_pct=0.70):
